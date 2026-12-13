@@ -3,8 +3,32 @@
 #include <Preferences.h>
 #include "game.h"
 
+// Touch calibration: raw endpoints for the two screen axes after swap
+// resolution, computed by the first-boot 4-target calibration.
+struct TouchCal {
+  uint32_t magic;  // 'T','C','A','1'
+  int32_t h1, h2;  // raw values at screen x = 25 and x = 295
+  int32_t v1, v2;  // raw values at screen y = 25 and y = 215
+  uint8_t swap;    // 1 if the raw X/Y axes are swapped vs the screen
+};
+
+constexpr uint32_t TOUCH_CAL_MAGIC = 0x54434131u;  // "TCA1"
+
 class NvsStore : public dw::Store {
  public:
+  bool loadTouchCal(TouchCal& c) {
+    Preferences p;
+    if (!p.begin("dw", true)) return false;
+    bool ok = p.getBytes("tcal", &c, sizeof c) == sizeof c && c.magic == TOUCH_CAL_MAGIC;
+    p.end();
+    return ok;
+  }
+  void saveTouchCal(const TouchCal& c) {
+    Preferences p;
+    if (!p.begin("dw", false)) return;
+    p.putBytes("tcal", &c, sizeof c);
+    p.end();
+  }
   bool hasPrefs() {
     Preferences p;
     if (!p.begin("dw", true)) return false;

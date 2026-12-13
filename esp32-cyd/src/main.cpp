@@ -30,6 +30,8 @@ static TFT_eSPI tft;
 static XPT2046_Touchscreen touch(TOUCH_CS_PIN, TOUCH_IRQ_PIN);
 static NvsStore nvs;
 static dw::Game* game;
+static TouchCal tcal;
+static bool tcalValid = false;
 
 // ---------------------------------------------------------------- palette
 
@@ -65,7 +67,7 @@ static int nBtns;
 
 enum {
   ID_NONE = 0, ID_SELL, ID_JET, ID_BUY, ID_MENU, ID_OK, ID_CANCEL, ID_START,
-  ID_NEWGAME, ID_SCORES, ID_VERIFY, ID_ABOUT, ID_BACK,
+  ID_NEWGAME, ID_SCORES, ID_VERIFY, ID_ABOUT, ID_CALIB, ID_BACK,
   ID_LOC_BASE = 200,   // + location index
   ID_ROW_BASE = 300,   // + drug index (sell zone)
   ID_PRICE_BASE = 400, // + drug index (buy zone)
@@ -215,10 +217,84 @@ static void waitRelease() {
 static bool getTouchPt(uint16_t& sx, uint16_t& sy) {
   if (!touch.tirqTouched() || !touch.touched()) return false;
   TS_Point p = touch.getPoint();
-  // raw ~0..4095; adjust the two map() pairs if your unit is offset
-  sx = constrain((int)map(p.x, 200, 3700, 1, 320), 1, 320);
-  sy = constrain((int)map(p.y, 240, 3800, 1, 240), 1, 240);
+  if (tcalValid) {
+    int h = tcal.swap ? p.y : p.x;
+    int v = tcal.swap ? p.x : p.y;
+    sx = constrain((int)map(h, (long)tcal.h1, (long)tcal.h2, 0, 320), 0, 319);
+    sy = constrain((int)map(v, (long)tcal.v1, (long)tcal.v2, 0, 240), 0, 239);
+  } else {
+    sx = constrain((int)map(p.x, 200, 3700, 1, 320), 1, 320);
+    sy = constrain((int)map(p.y, 240, 3800, 1, 240), 1, 240);
+  }
   return true;
+}
+
+static void drawCross(int cx, int cy) {
+  tft.fillRect(cx - 8, cy, 17, 1, TFT_WHITE);
+  tft.fillRect(cx, cy - 8, 1, 17, TFT_WHITE);
+  tft.drawPixel(cx, cy, TFT_RED);
+}
+
+// first-boot 4-target calibration; crosshairs at the corners of the usable
+// area, raw endpoints persisted to NVS, raw-axis swap auto-detected
+static void runTouchCalibration() {
+  static const int TXP[4] = {25, 295, 25, 295};
+  static const int TYP[4] = {25, 25, 215, 215};
+  int32_t rx[4] = {0}, ry[4] = {0};
+  tft.fillScreen(TFT_BLACK);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.setTextFont(2);
+  tft.setTextDatum(MC_DATUM);
+  for (int i = 0; i < 4; i++) {
+    char msg[24];
+    snprintf(msg, sizeof msg, "Touch the cross %d/4", i + 1);
+    tft.drawString(msg, 160, 120);
+    drawCross(TXP[i], TYP[i]);
+    uint16_t sx, sy;
+    while (!getTouchPt(sx, sy)) delay(10);
+    int64_t ax = 0, ay = 0;
+    int n = 0;
+    while (touch.touched() && n < 24) {
+      TS_Point p = touch.getPoint();
+      ax += p.x;
+      ay += p.y;
+      n++;
+      delay(5);
+    }
+    if (n == 0) {
+      TS_Point p = touch.getPoint();
+      ax = p.x;
+      ay = p.y;
+      n = 1;
+    }
+    rx[i] = (int32_t)(ax / n);
+    ry[i] = (int32_t)(ay / n);
+    waitRelease();
+    delay(200);
+    tft.fillRect(TXP[i] - 8, TYP[i] - 8, 17, 17, TFT_BLACK);
+  }
+  TouchCal c;
+  c.magic = TOUCH_CAL_MAGIC;
+  c.swap = (abs((int)(ry[1] - ry[0])) > abs((int)(rx[1] - rx[0]))) ? 1 : 0;
+  if (c.swap) {
+    c.h1 = ry[0];
+    c.h2 = ry[1];
+    c.v1 = rx[0];
+    c.v2 = rx[2];
+  } else {
+    c.h1 = rx[0];
+    c.h2 = rx[1];
+    c.v1 = ry[0];
+    c.v2 = ry[2];
+  }
+  if (c.h1 == c.h2) { c.h1 = 200; c.h2 = 3700; }
+  if (c.v1 == c.v2) { c.v1 = 240; c.v2 = 3800; }
+  nvs.saveTouchCal(c);
+  tcal = c;
+  tcalValid = true;
+  tft.drawString("Calibrated", 160, 120);
+  delay(800);
+  tft.setTextDatum(TL_DATUM);
 }
 
 static int hitBtn(uint16_t x, uint16_t y) {
@@ -629,17 +705,17 @@ static void drawAbout() {
 
 // ---- menu overlay (Palm menu dropdown) ----
 
-static const char* MENU_ITEMS[] = {"New Game", "High Scores", "Verify Scores", "About"};
+static const char* MENU_ITEMS[] = {"New Game", "High Scores", "Verify Scores", "About", "Calibrate Touch"};
 
 static void drawMenuOverlay() {
   int mw = 80, mx = 4, my = 15;
-  int mh = 13 * 4 + 4;
+  int mh = 13 * 5 + 4;
   pPaper(mx, my, mw, mh);
   tft.fillRect(PX(mx), PY(my), PW(mw), PW(mh), C_PAPER);
   dialogFrame(mx, my, mw, mh);
   tft.setTextColor(C_INK);
   tft.setTextFont(2);
-  for (int i = 0; i < 4; i++) {
+  for (int i = 0; i < 5; i++) {
     tft.drawString(MENU_ITEMS[i], PX(mx + 4), PY(my + 3 + i * 13) - 1);
     addBtn(PX(mx), PY(my + i * 13), PW(mw), PW(13), nullptr, ID_NEWGAME + i);
   }
@@ -868,6 +944,7 @@ static void handleMenuTouch(int id) {
       break;
     case ID_VERIFY: verifyScores(); drawMain(); break;
     case ID_ABOUT: form = F_ABOUT; drawAbout(); break;
+    case ID_CALIB: runTouchCalibration(); drawMain(); break;
   }
 }
 
@@ -882,6 +959,9 @@ void setup() {
   SPI.begin(TOUCH_CLK_PIN, TOUCH_MISO_PIN, TOUCH_MOSI_PIN, TOUCH_CS_PIN);
   touch.begin();
   touch.setRotation(1);
+
+  tcalValid = nvs.loadTouchCal(tcal);
+  if (!tcalValid) runTouchCalibration();
 
   static CydUI ui;
   static dw::Game g(ui, nvs);
