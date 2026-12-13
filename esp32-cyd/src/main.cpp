@@ -932,6 +932,27 @@ static void showMain() {
   }
 }
 
+static void redrawForm() {
+  switch (form) {
+    case F_INTRO: drawIntro(); break;
+    case F_START: drawStart(); break;
+    case F_JET: drawJet(); break;
+    case F_MAIN: drawMain(); break;
+    case F_GAMEOVER: drawGameOver(); break;
+    case F_SCORES: drawHighScores(); break;
+    case F_ABOUT: drawAbout(); break;
+  }
+}
+
+// hold BOOT ~1 second at any time to re-run display orientation + touch setup
+static void runSetupWizard() {
+  menuOpen = false;
+  chooseRotation();
+  saveDispRot();
+  runTouchCalibration();
+  redrawForm();
+}
+
 static void verifyScores() {
   if (game->hsScore(0) == 0) { alert(9017); return; }
   int i = 0, btn;
@@ -1001,6 +1022,7 @@ static void handleMenuTouch(int id) {
 // ---------------------------------------------------------------- setup/loop
 
 void setup() {
+  pinMode(0, INPUT_PULLUP);
   pinMode(TFT_BL, OUTPUT);
   digitalWrite(TFT_BL, HIGH);
   tft.init();
@@ -1041,6 +1063,15 @@ void setup() {
 }
 
 void loop() {
+  if (digitalRead(0) == LOW) {
+    uint32_t t0 = millis();
+    delay(20);
+    while (digitalRead(0) == LOW) delay(10);
+    if (millis() - t0 >= 400) {
+      runSetupWizard();
+      return;
+    }
+  }
   uint16_t x, y;
   if (!getTouchPt(x, y)) {
     delay(10);

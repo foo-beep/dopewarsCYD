@@ -57,7 +57,9 @@ flip the view 180 degrees and hold the **BOOT** button when the text is
 upright. It then runs a 4-point touch calibration: touch the four crosshairs
 when prompted. Both settings are saved to NVS, so this happens only once per
 device. Re-run them any time via Menu > Display Setup (which also re-runs the
-touch calibration) or Menu > Calibrate Touch.
+touch calibration) or Menu > Calibrate Touch - the menu opens by tapping the
+location-name title bar on the market screen. Holding the **BOOT** button for
+about a second at any time also re-runs the full setup.
 
 ## Host test
 
