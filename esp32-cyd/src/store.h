@@ -12,10 +12,31 @@ struct TouchCal {
   uint8_t swap;    // 1 if the raw X/Y axes are swapped vs the screen
 };
 
-constexpr uint32_t TOUCH_CAL_MAGIC = 0x54434131u;  // "TCA1"
+constexpr uint32_t TOUCH_CAL_MAGIC = 0x54434132u;  // "TCA2"
+
+// Display configuration: panel rotation chosen at first boot
+struct DispCfg {
+  uint32_t magic;  // 'R','O','T','1'
+  int8_t rot;      // TFT_eSPI rotation (1 or 3)
+};
+
+constexpr uint32_t DISP_CFG_MAGIC = 0x524F5431u;  // "ROT1"
 
 class NvsStore : public dw::Store {
  public:
+  bool loadDispCfg(DispCfg& c) {
+    Preferences p;
+    if (!p.begin("dw", true)) return false;
+    bool ok = p.getBytes("disp", &c, sizeof c) == sizeof c && c.magic == DISP_CFG_MAGIC;
+    p.end();
+    return ok;
+  }
+  void saveDispCfg(const DispCfg& c) {
+    Preferences p;
+    if (!p.begin("dw", false)) return;
+    p.putBytes("disp", &c, sizeof c);
+    p.end();
+  }
   bool loadTouchCal(TouchCal& c) {
     Preferences p;
     if (!p.begin("dw", true)) return false;

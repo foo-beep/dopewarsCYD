@@ -32,6 +32,7 @@ static NvsStore nvs;
 static dw::Game* game;
 static TouchCal tcal;
 static bool tcalValid = false;
+static uint8_t dispRot = 1;
 
 // ---------------------------------------------------------------- palette
 
@@ -67,7 +68,7 @@ static int nBtns;
 
 enum {
   ID_NONE = 0, ID_SELL, ID_JET, ID_BUY, ID_MENU, ID_OK, ID_CANCEL, ID_START,
-  ID_NEWGAME, ID_SCORES, ID_VERIFY, ID_ABOUT, ID_CALIB, ID_BACK,
+  ID_NEWGAME, ID_SCORES, ID_VERIFY, ID_ABOUT, ID_CALIB, ID_DISP, ID_BACK,
   ID_LOC_BASE = 200,   // + location index
   ID_ROW_BASE = 300,   // + drug index (sell zone)
   ID_PRICE_BASE = 400, // + drug index (buy zone)
@@ -295,6 +296,49 @@ static void runTouchCalibration() {
   tft.drawString("Calibrated", 160, 120);
   delay(800);
   tft.setTextDatum(TL_DATUM);
+}
+
+static void saveDispRot() {
+  DispCfg c;
+  c.magic = DISP_CFG_MAGIC;
+  c.rot = dispRot;
+  nvs.saveDispCfg(c);
+}
+
+// first-boot display orientation: tap anywhere to flip the view 180 degrees,
+// hold the BOOT button (GPIO0) to accept; touch polarity is irrelevant here,
+// so this works before touch calibration
+static void chooseRotation() {
+  pinMode(0, INPUT_PULLUP);
+  uint8_t r = dispRot;
+  for (;;) {
+    tft.setRotation(r);
+    tft.fillScreen(C_PAPER);
+    tft.setTextColor(C_INK);
+    tft.setTextFont(4);
+    tft.setTextDatum(MC_DATUM);
+    tft.drawString("Dope Wars", 160, 60);
+    tft.setTextFont(2);
+    tft.drawString("Tap the screen to flip the view.", 160, 120);
+    tft.drawString("When upright, hold BOOT to save.", 160, 140);
+    tft.setTextDatum(TL_DATUM);
+    for (;;) {
+      if (digitalRead(0) == LOW) {
+        dispRot = r;
+        delay(300);
+        while (digitalRead(0) == LOW) delay(10);
+        return;
+      }
+      uint16_t x, y;
+      if (getTouchPt(x, y)) {
+        waitRelease();
+        r = (r == 1) ? 3 : 1;
+        delay(300);
+        break;
+      }
+      delay(10);
+    }
+  }
 }
 
 static int hitBtn(uint16_t x, uint16_t y) {
@@ -705,17 +749,17 @@ static void drawAbout() {
 
 // ---- menu overlay (Palm menu dropdown) ----
 
-static const char* MENU_ITEMS[] = {"New Game", "High Scores", "Verify Scores", "About", "Calibrate Touch"};
+static const char* MENU_ITEMS[] = {"New Game", "High Scores", "Verify Scores", "About", "Calibrate Touch", "Display Setup"};
 
 static void drawMenuOverlay() {
   int mw = 80, mx = 4, my = 15;
-  int mh = 13 * 5 + 4;
+  int mh = 13 * 6 + 4;
   pPaper(mx, my, mw, mh);
   tft.fillRect(PX(mx), PY(my), PW(mw), PW(mh), C_PAPER);
   dialogFrame(mx, my, mw, mh);
   tft.setTextColor(C_INK);
   tft.setTextFont(2);
-  for (int i = 0; i < 5; i++) {
+  for (int i = 0; i < 6; i++) {
     tft.drawString(MENU_ITEMS[i], PX(mx + 4), PY(my + 3 + i * 13) - 1);
     addBtn(PX(mx), PY(my + i * 13), PW(mw), PW(13), nullptr, ID_NEWGAME + i);
   }
@@ -945,6 +989,12 @@ static void handleMenuTouch(int id) {
     case ID_VERIFY: verifyScores(); drawMain(); break;
     case ID_ABOUT: form = F_ABOUT; drawAbout(); break;
     case ID_CALIB: runTouchCalibration(); drawMain(); break;
+    case ID_DISP:
+      chooseRotation();
+      saveDispRot();
+      runTouchCalibration();
+      drawMain();
+      break;
   }
 }
 
@@ -959,6 +1009,15 @@ void setup() {
   SPI.begin(TOUCH_CLK_PIN, TOUCH_MISO_PIN, TOUCH_MOSI_PIN, TOUCH_CS_PIN);
   touch.begin();
   touch.setRotation(1);
+
+  DispCfg dc;
+  if (nvs.loadDispCfg(dc)) {
+    dispRot = dc.rot;
+    tft.setRotation(dispRot);
+  } else {
+    chooseRotation();
+    saveDispRot();
+  }
 
   tcalValid = nvs.loadTouchCal(tcal);
   if (!tcalValid) runTouchCalibration();
