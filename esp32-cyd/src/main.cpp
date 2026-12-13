@@ -215,14 +215,19 @@ static void waitRelease() {
   while (touch.touched()) delay(10);
 }
 
+static void calMap(int h, int v, int& sx, int& sy) {
+  sx = constrain((int)map(h, (long)tcal.h1, (long)tcal.h2, 0, 320), 0, 319);
+  sy = constrain((int)map(v, (long)tcal.v1, (long)tcal.v2, 0, 240), 0, 239);
+}
+
 static bool getTouchPt(uint16_t& sx, uint16_t& sy) {
   if (!touch.tirqTouched() || !touch.touched()) return false;
   TS_Point p = touch.getPoint();
   if (tcalValid) {
-    int h = tcal.swap ? p.y : p.x;
-    int v = tcal.swap ? p.x : p.y;
-    sx = constrain((int)map(h, (long)tcal.h1, (long)tcal.h2, 0, 320), 0, 319);
-    sy = constrain((int)map(v, (long)tcal.v1, (long)tcal.v2, 0, 240), 0, 239);
+    int tx, ty;
+    calMap(tcal.swap ? p.y : p.x, tcal.swap ? p.x : p.y, tx, ty);
+    sx = tx;
+    sy = ty;
   } else {
     sx = constrain((int)map(p.x, 200, 3700, 1, 320), 1, 320);
     sy = constrain((int)map(p.y, 240, 3800, 1, 240), 1, 240);
@@ -236,65 +241,130 @@ static void drawCross(int cx, int cy) {
   tft.drawPixel(cx, cy, TFT_RED);
 }
 
-// first-boot 4-target calibration; crosshairs at the corners of the usable
-// area, raw endpoints persisted to NVS, raw-axis swap auto-detected
+static void sortInt(int32_t* a, int n) {
+  for (int i = 1; i < n; i++) {
+    int32_t v = a[i];
+    int j = i - 1;
+    while (j >= 0 && a[j] > v) {
+      a[j + 1] = a[j];
+      j--;
+    }
+    a[j + 1] = v;
+  }
+}
+
+// 4-target calibration with median sampling, pressure filtering and a
+// self-check: the measured points are mapped back and the worst axis error is
+// shown; poor passes are retried automatically (up to 3), best pass is saved
 static void runTouchCalibration() {
   static const int TXP[4] = {25, 295, 25, 295};
   static const int TYP[4] = {25, 25, 215, 215};
-  int32_t rx[4] = {0}, ry[4] = {0};
+  TouchCal best;
+  int bestErr = 0x7fffffff;
   tft.fillScreen(TFT_BLACK);
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
   tft.setTextFont(2);
   tft.setTextDatum(MC_DATUM);
-  for (int i = 0; i < 4; i++) {
-    char msg[24];
-    snprintf(msg, sizeof msg, "Touch the cross %d/4", i + 1);
-    tft.drawString(msg, 160, 120);
-    drawCross(TXP[i], TYP[i]);
-    uint16_t sx, sy;
-    while (!getTouchPt(sx, sy)) delay(10);
-    int64_t ax = 0, ay = 0;
-    int n = 0;
-    while (touch.touched() && n < 24) {
-      TS_Point p = touch.getPoint();
-      ax += p.x;
-      ay += p.y;
-      n++;
-      delay(5);
+  for (int pass = 0; pass < 3; pass++) {
+    int32_t rx[4] = {0}, ry[4] = {0};
+    for (int i = 0; i < 4; i++) {
+      char msg[24];
+      snprintf(msg, sizeof msg, "Touch the cross %d/4", i + 1);
+      tft.fillRect(0, 80, 320, 30, TFT_BLACK);
+      tft.drawString(msg, 160, 95);
+      drawCross(TXP[i], TYP[i]);
+      uint16_t sx, sy;
+      while (!getTouchPt(sx, sy)) delay(10);
+      delay(40);
+      int32_t xs[64], ys[64], zs[64];
+      int n = 0;
+      while (touch.touched() && n < 64) {
+        TS_Point p = touch.getPoint();
+        xs[n] = p.x;
+        ys[n] = p.y;
+        zs[n] = p.z;
+        n++;
+        delay(4);
+      }
+      int32_t ax[64], ay[64];
+      int m = 0;
+      for (int k = 0; k < n; k++) {
+        if (zs[k] > 300) {
+          ax[m] = xs[k];
+          ay[m] = ys[k];
+          m++;
+        }
+      }
+      if (m == 0) {
+        m = n;
+        for (int k = 0; k < n; k++) {
+          ax[k] = xs[k];
+          ay[k] = ys[k];
+        }
+      }
+      sortInt(ax, m);
+      sortInt(ay, m);
+      rx[i] = ax[m / 2];
+      ry[i] = ay[m / 2];
+      waitRelease();
+      delay(200);
+      tft.fillRect(TXP[i] - 8, TYP[i] - 8, 17, 17, TFT_BLACK);
+      char stat[40];
+      snprintf(stat, sizeof stat, "raw %d: %d,%d", i + 1, (int)rx[i], (int)ry[i]);
+      tft.fillRect(0, 185, 320, 24, TFT_BLACK);
+      tft.drawString(stat, 160, 197);
     }
-    if (n == 0) {
-      TS_Point p = touch.getPoint();
-      ax = p.x;
-      ay = p.y;
-      n = 1;
+    TouchCal c;
+    c.magic = TOUCH_CAL_MAGIC;
+    c.swap = (abs((int)(ry[1] - ry[0])) > abs((int)(rx[1] - rx[0]))) ? 1 : 0;
+    if (c.swap) {
+      c.h1 = ry[0];
+      c.h2 = ry[1];
+      c.v1 = rx[0];
+      c.v2 = rx[2];
+    } else {
+      c.h1 = rx[0];
+      c.h2 = rx[1];
+      c.v1 = ry[0];
+      c.v2 = ry[2];
     }
-    rx[i] = (int32_t)(ax / n);
-    ry[i] = (int32_t)(ay / n);
-    waitRelease();
-    delay(200);
-    tft.fillRect(TXP[i] - 8, TYP[i] - 8, 17, 17, TFT_BLACK);
+    if (c.h1 == c.h2) { c.h1 = 200; c.h2 = 3700; }
+    if (c.v1 == c.v2) { c.v1 = 240; c.v2 = 3800; }
+    int err = 0;
+    for (int i = 0; i < 4; i++) {
+      int h = c.swap ? ry[i] : rx[i];
+      int v = c.swap ? rx[i] : ry[i];
+      int sx = (int)map(h, (long)c.h1, (long)c.h2, 0, 320);
+      int sy = (int)map(v, (long)c.v1, (long)c.v2, 0, 240);
+      int dx = abs(sx - TXP[i]);
+      int dy = abs(sy - TYP[i]);
+      if (dx > err) err = dx;
+      if (dy > err) err = dy;
+    }
+    if (err < bestErr) {
+      best = c;
+      bestErr = err;
+    }
+    if (err <= 40) break;
+    if (pass < 2) {
+      char msg[32];
+      snprintf(msg, sizeof msg, "Poor aim (%dpx), touch to retry", err);
+      tft.fillRect(0, 80, 320, 30, TFT_BLACK);
+      tft.drawString(msg, 160, 95);
+      uint16_t sx, sy;
+      while (!getTouchPt(sx, sy)) delay(10);
+      waitRelease();
+      delay(200);
+    }
   }
-  TouchCal c;
-  c.magic = TOUCH_CAL_MAGIC;
-  c.swap = (abs((int)(ry[1] - ry[0])) > abs((int)(rx[1] - rx[0]))) ? 1 : 0;
-  if (c.swap) {
-    c.h1 = ry[0];
-    c.h2 = ry[1];
-    c.v1 = rx[0];
-    c.v2 = rx[2];
-  } else {
-    c.h1 = rx[0];
-    c.h2 = rx[1];
-    c.v1 = ry[0];
-    c.v2 = ry[2];
-  }
-  if (c.h1 == c.h2) { c.h1 = 200; c.h2 = 3700; }
-  if (c.v1 == c.v2) { c.v1 = 240; c.v2 = 3800; }
-  nvs.saveTouchCal(c);
-  tcal = c;
+  nvs.saveTouchCal(best);
+  tcal = best;
   tcalValid = true;
-  tft.drawString("Calibrated", 160, 120);
-  delay(800);
+  char msg[32];
+  snprintf(msg, sizeof msg, "Calibrated (err %dpx)", bestErr);
+  tft.fillRect(0, 80, 320, 30, TFT_BLACK);
+  tft.drawString(msg, 160, 95);
+  delay(1200);
   tft.setTextDatum(TL_DATUM);
 }
 
@@ -495,11 +565,12 @@ static int showAlert(const dw::Alert& a, const char* p1 = "", const char* p2 = "
   applyParams(a.message, p1, p2, p3, msg, sizeof msg);
   char lines[12][64];
   int nLines;
-  wrap(msg, 22, lines, 12, nLines);  // ~132 palm px at 6px/char
+  int maxL = kbUp ? 5 : 10;  // keep the box inside the visible area
+  wrap(msg, 22, lines, maxL, nLines);
   int boxH = 11 + 3 + nLines * 11 + 4 + 16 + 4;
   int boxW = 140;
   int boxX = (160 - boxW) / 2;
-  int boxY = (visibleBottom(kbUp) - PW(boxH) / 2 + 3) * 2 / 3;
+  int boxY = (visibleBottom(kbUp) - PW(boxH)) / 3;
   if (boxY < 2) boxY = 2;
 
   pPaper(boxX - 2, boxY - 2, boxW + 4, boxH + 4);
