@@ -36,9 +36,12 @@ class UI {
   // Returns the 0-based index of the pressed button.
   virtual int alert(const Alert& a, const char* p1 = "", const char* p2 = "",
                     const char* p3 = "") = 0;
-  // Numeric keypad. hasMax shows a Max button (maxVal), has000 a "×1000" button.
-  virtual int amountDialog(const char* title, const char* prompt, bool hasMax,
-                           double maxVal, bool has000, double& outValue) = 0;
+  // Palm-style amount dialog. question (may be "") is drawn next to the field;
+  // maxLabel ("", "Max", "Max Amount", "Entire Debt") enables the max button;
+  // has000 adds the "\"000\"" button.
+  virtual int amountDialog(const char* title, const char* prompt, const char* question,
+                           const char* maxLabel, double maxVal, bool has000,
+                           double& outValue) = 0;
   // On-screen text entry. Returns false if cancelled.
   virtual bool textDialog(const char* title, const char* prompt, char* out,
                           int maxLen) = 0;

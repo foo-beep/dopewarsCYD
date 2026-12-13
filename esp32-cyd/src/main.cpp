@@ -1,12 +1,16 @@
 // DopeWars 2.4.6 for the ESP32 "Cheap Yellow Display" (ESP32-2432S028).
-// Native C++ port of the web/Palm OS remake in the repository root; the game
-// rules, prices, odds, wording and the original's quirks all match.
+// Native C++ port of the web/Palm OS remake in the repository root.
 //
-// Hardware: ILI9341 320x240 display (HSPI), XPT2046 resistive touch (shared
-// SPI, TOUCH_CS), NVS-backed saves, no extra libraries beyond TFT_eSPI.
+// UI: the web "Screen" view only - the plain 160x160 Palm game screen, scaled
+// 1.5x to 240x240 (black borders left/right), rendered with the same drawing
+// rules as palmos.js (black title bars, dithered trigger frames, dotted field
+// underlines, 2px dialog frames). No Palm device chrome, no Modern restyling.
 //
-// UI: tap a quantity to sell, a price to buy (as in the Palm original),
-// Jet to travel. Alerts and amount dialogs reproduce the Palm resource texts.
+// Input: an on-screen keyboard area slides over the bottom of the screen for
+// field edits; it alternates between letters (abc) and numerals (123) to match
+// the field being edited, with a manual toggle. Buttons: Ok / Max / "000" /
+// Cancel per the original forms, plus Entire Debt (repay) and Max Amount
+// (borrow).
 #include <Arduino.h>
 #include <SPI.h>
 #include <TFT_eSPI.h>
@@ -27,35 +31,25 @@ static XPT2046_Touchscreen touch(TOUCH_CS_PIN, TOUCH_IRQ_PIN);
 static NvsStore nvs;
 static dw::Game* game;
 
-// CYD ESP32-2432S028 touch wiring (separate VSPI bus, not the display bus)
-#define TOUCH_CLK_PIN 25
-#define TOUCH_MISO_PIN 39
-#define TOUCH_MOSI_PIN 32
-#define TOUCH_CS_PIN 33
-#define TOUCH_IRQ_PIN 36
-
 // ---------------------------------------------------------------- palette
 
-static const uint16_t C_BG = TFT_BLACK;
-static const uint16_t C_TITLE_BG = TFT_NAVY;
-static const uint16_t C_TITLE_FG = TFT_WHITE;
-static const uint16_t C_TEXT = TFT_WHITE;
-static const uint16_t C_DIM = TFT_DARKGREY;
-static const uint16_t C_BTN = TFT_DARKGREEN;
-static const uint16_t C_BTN_OFF = 0x2104;
-static const uint16_t C_ROW_ALT = 0x1040;  // subtle stripe
-static const uint16_t C_OK = TFT_DARKGREEN;
-static const uint16_t C_CANCEL = TFT_MAROON;
-static const uint16_t C_MAX = 0x7220;
+static const uint16_t C_PAPER = TFT_WHITE;
+static const uint16_t C_INK = TFT_BLACK;
+static const uint16_t C_KB_BG = 0x1082;      // keyboard panel: dark grey-green
+static const uint16_t C_KB_KEY = 0x2124;     // keyboard keys
+static const uint16_t C_KB_OK = TFT_DARKGREEN;
+static const uint16_t C_KB_TOGGLE = 0x7220;  // amber-ish toggle
 
 // ---------------------------------------------------------------- layout
 
-static const int W = 320, H = 240;
-static const int TITLE_H = 22;
-static const int ROW_H = 20;
-static const int TABLE_Y = TITLE_H + 12;             // header + 8 rows
-static const int STATS_Y = TABLE_Y + 8 * ROW_H;
-static const int BTN_Y = H - 24;
+// Palm 160x160 screen scaled 1.5x, centred: 40px black borders left/right.
+static const int GAME_X = 40, GAME_Y = 0, GAME_W = 240, GAME_H = 240;
+static inline int PX(int x) { return GAME_X + x * 3 / 2; }
+static inline int PY(int y) { return y * 3 / 2; }
+static inline int PW(int w) { return w * 3 / 2; }
+
+// on-screen keyboard area (over the bottom of the screen while editing)
+static const int KB_Y = 150, KB_H = 90;
 
 // ---------------------------------------------------------------- buttons
 
@@ -66,42 +60,150 @@ struct Btn {
   bool enabled;
 };
 
-static Btn btns[32];
+static Btn btns[40];
 static int nBtns;
 
 enum {
   ID_NONE = 0, ID_SELL, ID_JET, ID_BUY, ID_MENU, ID_OK, ID_CANCEL, ID_START,
-  ID_NEWGAME, ID_SCORES, ID_VERIFY, ID_ABOUT, ID_BACK, ID_LOC0, ID_KEYB =
-  100,  // keyboard keys start at 100
-  ID_LOC_BASE = 200,  // + location index
-  ID_ROW_BASE = 300,  // + drug index (sell zone)
-  ID_PRICE_BASE = 400,  // + drug index (buy zone)
-  ID_KEY_BASE = 500,  // + keypad key
+  ID_NEWGAME, ID_SCORES, ID_VERIFY, ID_ABOUT, ID_BACK,
+  ID_LOC_BASE = 200,   // + location index
+  ID_ROW_BASE = 300,   // + drug index (sell zone)
+  ID_PRICE_BASE = 400, // + drug index (buy zone)
 };
 
 static void resetBtns() { nBtns = 0; }
 
 static void addBtn(int16_t x, int16_t y, int16_t w, int16_t h, const char* label, int id,
                    bool enabled = true) {
-  if (nBtns >= 32) return;
+  if (nBtns >= 40) return;
   btns[nBtns++] = {x, y, w, h, label, id, enabled};
 }
 
 static void drawBtn(const Btn& b, uint16_t color) {
-  tft.fillRect(b.x, b.y, b.w, b.h, b.enabled ? color : C_BTN_OFF);
+  tft.fillRect(b.x, b.y, b.w, b.h, color);
   tft.drawRect(b.x, b.y, b.w, b.h, TFT_WHITE);
   if (b.label && b.label[0]) {
     tft.setTextColor(TFT_WHITE);
     tft.setTextDatum(MC_DATUM);
-    tft.setTextSize(1);
     tft.setTextFont(2);
     tft.drawString(b.label, b.x + b.w / 2, b.y + b.h / 2 + 1);
     tft.setTextDatum(TL_DATUM);
   }
 }
 
-static void drawBtns(uint16_t color = C_BTN) {
-  for (int i = 0; i < nBtns; i++) drawBtn(btns[i], color);
+// Palm std font ~6px/char at 1x
+static int textW(const char* s, bool large = false) {
+  return tft.textWidth(s, large ? 4 : 2);
+}
+
+// plain text on white, Palm coords
+static void pText(const char* s, int x, int y, bool bold = false) {
+  int tw = textW(s);
+  tft.fillRect(PX(x), PY(y), tw, PW(11), C_PAPER);
+  tft.setTextColor(C_INK);
+  tft.setTextFont(2);
+  tft.drawString(s, PX(x), PY(y) - 1);
+  if (bold) tft.drawString(s, PX(x) + 1, PY(y) - 1);
+}
+
+// inverted text on black (title bars)
+static void pTextInv(const char* s, int x, int y) {
+  tft.setTextColor(C_PAPER);
+  tft.setTextFont(2);
+  tft.drawString(s, PX(x), PY(y) - 1);
+  tft.drawString(s, PX(x) + 1, PY(y) - 1);
+}
+
+static void pInk(int x, int y, int w, int h) { tft.fillRect(PX(x), PY(y), PW(w), PW(h), C_INK); }
+static void pPaper(int x, int y, int w, int h) { tft.fillRect(PX(x), PY(y), PW(w), PW(h), C_PAPER); }
+
+// ---------------------------------------------------------------- palm widgets
+
+// 1px round frame drawn just outside (x,y,w,h), like Palm buttons
+static void roundFrame(int x, int y, int w, int h) {
+  int fx = x - 1, fy = y - 1, fw = w + 2, fh = h + 2;
+  pInk(fx + 2, fy, fw - 4, 1);
+  pInk(fx + 2, fy + fh - 1, fw - 4, 1);
+  pInk(fx, fy + 2, 1, fh - 4);
+  pInk(fx + fw - 1, fy + 2, 1, fh - 4);
+  pInk(fx + 1, fy + 1, 1, 1);
+  pInk(fx + fw - 2, fy + 1, 1, 1);
+  pInk(fx + 1, fy + fh - 2, 1, 1);
+  pInk(fx + fw - 2, fy + fh - 2, 1, 1);
+}
+
+// dithered 1px frame outside bounds, like Palm selector triggers
+static void grayRect(int x, int y, int w, int h) {
+  for (int i = x - 1; i <= x + w; i++) {
+    if ((i + y - 1) % 2 == 0) pInk(i, y - 1, 1, 1);
+    if ((i + y + h) % 2 == 0) pInk(i, y + h, 1, 1);
+  }
+  for (int j = y - 1; j <= y + h; j++) {
+    if ((x - 1 + j) % 2 == 0) pInk(x - 1, j, 1, 1);
+    if ((x + w + j) % 2 == 0) pInk(x + w, j, 1, 1);
+  }
+}
+
+// 2px dialog frame outside the window bounds
+static void dialogFrame(int x, int y, int w, int h) {
+  pInk(x - 1, y - 2, w + 2, 2);
+  pInk(x - 1, y + h, w + 2, 2);
+  pInk(x - 2, y - 1, 2, h + 2);
+  pInk(x + w, y - 1, 2, h + 2);
+}
+
+// modal: full-width black bar, centred white bold title. non-modal: black bar
+// behind the title only + 2px line under the title row.
+static void pTitle(int formX, int formY, int formW, const char* title, bool modal) {
+  if (!title || !title[0]) return;
+  int tw = textW(title) * 2 / 3;  // back to palm px
+  if (modal) {
+    pInk(formX, formY, formW, 11);
+    pTextInv(title, formX + (formW - tw) / 2, formY);
+  } else {
+    pInk(formX, formY, tw + 4, 11);
+    pTextInv(title, formX + 2, formY);
+    pInk(formX, formY + 11, formW, 2);
+  }
+}
+
+static void pButton(int x, int y, int w, int h, const char* label, int id, bool enabled = true) {
+  if (!enabled) return;
+  pPaper(x - 1, y - 1, w + 2, h + 2);
+  roundFrame(x, y, w, h);
+  int tw = textW(label);
+  tft.setTextColor(C_INK);
+  tft.setTextFont(2);
+  tft.drawString(label, PX(x) + (PW(w) - tw) / 2, PY(y) + (PW(h) - 16) / 2 - 1);
+  addBtn(PX(x - 1), PY(y - 1), PW(w + 2), PW(h + 2), label, id);
+}
+
+static void pTrigger(int x, int y, int w, int h, const char* label, int id, bool enabled = true) {
+  pPaper(x, y, w, h);
+  grayRect(x, y, w, h);
+  if (label && label[0]) {
+    int tw = textW(label);
+    tft.setTextColor(C_INK);
+    tft.setTextFont(2);
+    tft.drawString(label, PX(x) + (PW(w) - tw) / 2, PY(y) + (PW(h) - 16) / 2 - 1);
+  }
+  if (enabled) addBtn(PX(x - 1), PY(y - 1), PW(w + 2), PW(h + 2), nullptr, id);
+}
+
+static void pField(int x, int y, int w, int h, const char* text, bool focused) {
+  for (int l = 0; l < 1; l++) {
+    int uy = y + 10;
+    pPaper(x, y, w, 11);
+    for (int i = x; i < x + w; i += 2) pInk(i, uy, 1, 1);
+  }
+  tft.setTextColor(C_INK);
+  tft.setTextFont(2);
+  tft.drawString(text, PX(x), PY(y) - 1);
+  if (focused) {
+    int cx = x + (int)(textW(text) * 2 / 3);
+    if (cx > x + w - 1) cx = x + w - 1;
+    pInk(cx, y, 1, 10);
+  }
 }
 
 // ---------------------------------------------------------------- touch
@@ -114,9 +216,25 @@ static bool getTouchPt(uint16_t& sx, uint16_t& sy) {
   if (!touch.tirqTouched() || !touch.touched()) return false;
   TS_Point p = touch.getPoint();
   // raw ~0..4095; adjust the two map() pairs if your unit is offset
-  sx = constrain((int)map(p.x, 200, 3700, 1, W), 1, W);
-  sy = constrain((int)map(p.y, 240, 3800, 1, H), 1, H);
+  sx = constrain((int)map(p.x, 200, 3700, 1, 320), 1, 320);
+  sy = constrain((int)map(p.y, 240, 3800, 1, 240), 1, 240);
   return true;
+}
+
+static int hitBtn(uint16_t x, uint16_t y) {
+  for (int i = 0; i < nBtns; i++) {
+    const Btn& b = btns[i];
+    if (x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h) return b.enabled ? b.id : -1;
+  }
+  return ID_NONE;
+}
+
+// blocks for one button press; returns pressed id (ID_NONE if outside buttons)
+static int getButton() {
+  uint16_t x, y;
+  while (!getTouchPt(x, y)) delay(10);
+  waitRelease();
+  return hitBtn(x, y);
 }
 
 // ---------------------------------------------------------------- text utils
@@ -142,7 +260,6 @@ static void wrap(const char* s, int maxChars, char lines[][64], int maxLines, in
       len = cut - start;
       p = cut + 1;
     }
-    if (len == maxChars && *p && *p != ' ' && *p != '\n') { /* mid-word cut, fine */ }
     while (*p && *p != '\n' && *p == ' ') p++;
     memcpy(lines[nLines], start, len);
     lines[nLines][len] = 0;
@@ -167,390 +284,304 @@ static void applyParams(const char* msg, const char* p1, const char* p2, const c
   out[o] = 0;
 }
 
+// ---------------------------------------------------------------- keyboard
+
+static char kbBuf[24];
+static bool kbNumeric;
+
+static void drawKeyboard() {
+  tft.fillRect(0, KB_Y, 320, KB_H, C_KB_BG);
+  tft.drawFastHLine(0, KB_Y, 320, C_INK);
+  resetBtns();
+  // header: mode toggle, live buffer display, backspace, ok
+  addBtn(2, KB_Y + 3, 56, 22, kbNumeric ? "123" : "abc", 900, true);
+  drawBtn(btns[nBtns - 1], C_KB_TOGGLE);
+  tft.fillRect(62, KB_Y + 3, 158, 22, C_PAPER);
+  tft.drawRect(62, KB_Y + 3, 158, 22, C_INK);
+  tft.setTextColor(C_INK);
+  tft.setTextFont(2);
+  tft.drawString(kbBuf, 68, KB_Y + 8);
+  addBtn(224, KB_Y + 3, 34, 22, "<", 901, true);
+  drawBtn(btns[nBtns - 1], C_KB_KEY);
+  addBtn(262, KB_Y + 3, 56, 22, "Ok", 902, true);
+  drawBtn(btns[nBtns - 1], C_KB_OK);
+  tft.setTextDatum(TL_DATUM);
+
+  if (kbNumeric) {
+    // numerals: 1..5 / 6..0, two wide rows
+    const char* r1 = "12345";
+    const char* r2 = "67890";
+    for (int i = 0; i < 5; i++) {
+      char k[2] = {r1[i], 0};
+      addBtn(2 + i * 63, KB_Y + 29, 61, 27, k, '0' + r1[i] - '0', true);
+      drawBtn(btns[nBtns - 1], C_KB_KEY);
+      char k2[2] = {r2[i], 0};
+      addBtn(2 + i * 63, KB_Y + 59, 61, 27, k2, '0' + r2[i] - '0', true);
+      drawBtn(btns[nBtns - 1], C_KB_KEY);
+    }
+  } else {
+    // letters: QWERTY rows + space
+    const char* rows[3] = {"QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"};
+    for (int r = 0; r < 3; r++) {
+      int n = strlen(rows[r]);
+      int kw = (r == 0 ? 316 : r == 1 ? 316 : 220) / n;
+      int x0 = r == 0 ? 2 : r == 1 ? 5 : 2;
+      for (int i = 0; i < n; i++) {
+        char k[2] = {rows[r][i], 0};
+        addBtn(x0 + i * kw, KB_Y + 29 + r * 20, kw - 2, 18, k, rows[r][i], true);
+        drawBtn(btns[nBtns - 1], C_KB_KEY);
+      }
+    }
+    addBtn(172, KB_Y + 69, 146, 18, "space", ' ', true);
+    drawBtn(btns[nBtns - 1], C_KB_KEY);
+  }
+}
+
+// returns: 0 key handled (buffer updated), 1 ok, -1 untouched area
+static int keyboardTouch(uint16_t x, uint16_t y, int maxLen, bool numericField) {
+  int id = hitBtn(x, y);
+  if (id == ID_NONE || id == -1) return -1;
+  if (id == 900) {
+    kbNumeric = !kbNumeric;
+    drawKeyboard();
+    return 0;
+  }
+  if (id == 901) {  // backspace
+    if (strlen(kbBuf)) kbBuf[strlen(kbBuf) - 1] = 0;
+  } else if (id == 902) {  // ok
+    return 1;
+  } else if (id >= ' ') {
+    if ((int)strlen(kbBuf) < maxLen && (!numericField || (id >= '0' && id <= '9'))) {
+      int len = strlen(kbBuf);
+      kbBuf[len] = (char)id;
+      kbBuf[len + 1] = 0;
+    }
+  }
+  // refresh buffer displays
+  tft.fillRect(64, KB_Y + 5, 154, 18, C_PAPER);
+  tft.setTextColor(C_INK);
+  tft.setTextFont(2);
+  tft.drawString(kbBuf, 68, KB_Y + 8);
+  return 0;
+}
+
 // ---------------------------------------------------------------- alert
 
+static int visibleBottom(bool kbUp) { return kbUp ? KB_Y : GAME_H; }
+
 static int showAlert(const dw::Alert& a, const char* p1 = "", const char* p2 = "",
-                     const char* p3 = "") {
+                     const char* p3 = "", bool kbUp = false) {
   char msg[420];
   applyParams(a.message, p1, p2, p3, msg, sizeof msg);
   char lines[12][64];
   int nLines;
-  wrap(msg, 48, lines, 12, nLines);
-  int boxH = 14 + 10 + nLines * 10 + 8 + 26;
-  int boxY = (H - boxH) / 2;
-  int boxW = 300, boxX = (W - boxW) / 2;
-  tft.fillRect(boxX, boxY, boxW, boxH, 0x528A);  // dark slate
-  tft.drawRect(boxX, boxY, boxW, boxH, TFT_WHITE);
-  tft.fillRect(boxX + 1, boxY + 1, boxW - 2, 12, C_TITLE_BG);
-  tft.setTextColor(TFT_WHITE);
-  tft.setTextSize(1);
-  tft.setTextFont(1);
-  tft.drawString(a.title, boxX + 4, boxY + 3);
-  for (int i = 0; i < nLines; i++) tft.drawString(lines[i], boxX + 6, boxY + 24 + i * 10);
+  wrap(msg, 22, lines, 12, nLines);  // ~132 palm px at 6px/char
+  int boxH = 11 + 3 + nLines * 11 + 4 + 16 + 4;
+  int boxW = 140;
+  int boxX = (160 - boxW) / 2;
+  int boxY = (visibleBottom(kbUp) - PW(boxH) / 2 + 3) * 2 / 3;
+  if (boxY < 2) boxY = 2;
+
+  pPaper(boxX - 2, boxY - 2, boxW + 4, boxH + 4);
+  dialogFrame(boxX, boxY, boxW, boxH);
+  pInk(boxX, boxY, boxW, 11);
+  int tw = textW(a.title) * 2 / 3;
+  pTextInv(a.title, boxX + (boxW - tw) / 2, boxY);
+  tft.setTextColor(C_INK);
+  tft.setTextFont(2);
+  for (int i = 0; i < nLines; i++) tft.drawString(lines[i], PX(boxX + 5), PY(boxY + 14 + i * 11) - 1);
+
   resetBtns();
-  int bw = boxW / a.nButtons;
-  for (int i = 0; i < a.nButtons; i++)
-    addBtn(boxX + i * bw + 2, boxY + boxH - 26, bw - 4, 22, a.buttons[i], ID_OK + i);
-  drawBtns(TFT_OLIVE);
-  for (;;) {
-    uint16_t x, y;
-    while (!getTouchPt(x, y)) delay(10);
-    waitRelease();
-    for (int i = 0; i < nBtns; i++) {
-      const Btn& b = btns[i];
-      if (x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h) {
-        drawBtn(b, TFT_YELLOW);
-        delay(80);
-        return b.id - ID_OK;
-      }
-    }
+  int bx = boxX + boxW - 4;
+  for (int i = a.nButtons - 1; i >= 0; i--) {
+    int bw = (int)(textW(a.buttons[i]) * 2 / 3) + 16;
+    bx -= bw;
+    pButton(bx, boxY + boxH - 18, bw, 14, a.buttons[i], ID_OK + i);
   }
+  return getButton() - ID_OK;
 }
 
-static int alert(int id, const char* p1 = "", const char* p2 = "", const char* p3 = "") {
+static int alert(int id, const char* p1 = "", const char* p2 = "", const char* p3 = "",
+                 bool kbUp = false) {
   const dw::Alert* a = dw::alerts::find(id);
   if (!a) return 0;
-  return showAlert(*a, p1, p2, p3);
+  return showAlert(*a, p1, p2, p3, kbUp);
 }
 
-// ---------------------------------------------------------------- forms
+// ---------------------------------------------------------------- screen + forms
 
-static void drawTitleBar(const char* title, bool withMenu) {
-  tft.fillRect(0, 0, W, TITLE_H, C_TITLE_BG);
-  tft.setTextColor(C_TITLE_FG);
-  tft.setTextSize(1);
+static void drawScreenBg() {
+  tft.fillScreen(TFT_BLACK);
+  tft.fillRect(GAME_X, GAME_Y, GAME_W, GAME_H, C_PAPER);
+}
+
+static void drawScoreRows(int y0) {
+  char name[24];
+  tft.setTextColor(C_INK);
   tft.setTextFont(2);
-  tft.drawString(title, 4, 4);
-  if (withMenu) {
-    addBtn(W - 30, 0, 30, TITLE_H, nullptr, ID_MENU);
-    tft.fillRect(W - 32, 4, 4, 3, C_TITLE_FG);
-    tft.fillRect(W - 32, 10, 4, 3, C_TITLE_FG);
-    tft.fillRect(W - 32, 16, 4, 3, C_TITLE_FG);
+  for (int i = 0, y = y0; i < dw::HS_RECORDS; i++, y += 12) {
+    if (game->hsScore(i) < 1) continue;
+    game->hsName(i, name, sizeof name);
+    name[13] = 0;  // 88px clip at 6px/char
+    tft.drawString(name, PX(5), PY(y) - 1);
+    tft.drawString("$", PX(94), PY(y) - 1);
+    char score[16];
+    snprintf(score, sizeof score, "%d", (int)dw::dtoi(game->hsScore(i)));
+    tft.drawString(score, PX(100), PY(y) - 1);
   }
 }
 
-// ---- keypad dialog (amount entry) ----
-
-static int amountDialog(const char* title, const char* prompt, bool hasMax, double maxVal,
-                        bool has000, double& outValue) {
-  tft.fillScreen(C_BG);
-  drawTitleBar(title, false);
-  char lines[4][64];
-  int nLines;
-  wrap(prompt, 52, lines, 4, nLines);
-  tft.setTextColor(TFT_LIGHTGREY);
-  tft.setTextFont(1);
-  for (int i = 0; i < nLines; i++) tft.drawString(lines[i], 6, TITLE_H + 4 + i * 10);
-
-  char entry[14] = "";
-  int valY = TITLE_H + 40;
-  auto drawEntry = [&]() {
-    tft.fillRect(6, valY, W - 12, 20, TFT_BLACK);
-    tft.drawRect(6, valY, W - 12, 20, TFT_LIGHTGREY);
-    char shown[20];
-    snprintf(shown, sizeof shown, "$%s", entry);
-    tft.setTextColor(TFT_YELLOW);
-    tft.setTextFont(2);
-    tft.setTextDatum(TR_DATUM);
-    tft.drawString(shown, W - 12, valY + 3);
-    tft.setTextDatum(TL_DATUM);
-  };
-  drawEntry();
-
-  resetBtns();
-  const int kY = valY + 24;
-  const int kw = W / 4 - 4, kh = 33, gx = 4, gy = 3;
-  const char* kLabels[4][4] = {{"1", "2", "3", "<"}, {"4", "5", "6", "C"},
-                               {"7", "8", "9", "000"}, {"Max", "0", "Ok", "Cancel"}};
-  const int kIds[4][4] = {
-      {ID_KEY_BASE + 1, ID_KEY_BASE + 2, ID_KEY_BASE + 3, ID_KEY_BASE + 10},
-      {ID_KEY_BASE + 4, ID_KEY_BASE + 5, ID_KEY_BASE + 6, ID_KEY_BASE + 11},
-      {ID_KEY_BASE + 7, ID_KEY_BASE + 8, ID_KEY_BASE + 9, ID_KEY_BASE + 12},
-      {ID_KEY_BASE + 20, ID_KEY_BASE + 0, ID_KEY_BASE + 30, ID_KEY_BASE + 31}};
-  for (int r = 0; r < 4; r++)
-    for (int c = 0; c < 4; c++) {
-      bool enabled = true;
-      if (c == 3 && r == 2 && !has000) enabled = false;
-      if (c == 0 && r == 3 && !hasMax) enabled = false;
-      addBtn(c * (kw + gx) + 2, kY + r * (kh + gy), kw, kh, kLabels[r][c], kIds[r][c], enabled);
-    }
-  // draw with per-key colors
-  for (int i = 0; i < nBtns; i++) {
-    const Btn& b = btns[i];
-    uint16_t col = 0x2124;  // dark grey keys
-    if (b.id == ID_KEY_BASE + 30) col = C_OK;
-    else if (b.id == ID_KEY_BASE + 31) col = C_CANCEL;
-    else if (b.id == ID_KEY_BASE + 20) col = C_MAX;
-    drawBtn(b, col);
-  }
-
-  for (;;) {
-    uint16_t x, y;
-    while (!getTouchPt(x, y)) delay(10);
-    int hit = -1;
-    for (int i = 0; i < nBtns; i++) {
-      const Btn& b = btns[i];
-      if (x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h) hit = i;
-    }
-    if (hit < 0) { waitRelease(); continue; }
-    int k = btns[hit].id - ID_KEY_BASE;
-    drawBtn(btns[hit], TFT_YELLOW);
-    waitRelease();
-    drawBtn(btns[hit], btns[hit].id == ID_KEY_BASE + 30 ? C_OK
-             : btns[hit].id == ID_KEY_BASE + 31         ? C_CANCEL
-             : btns[hit].id == ID_KEY_BASE + 20         ? C_MAX
-                                                        : 0x2124);
-    if (k >= 0 && k <= 9 && strlen(entry) < 12) {
-      int len = strlen(entry);
-      entry[len] = (char)('0' + k);
-      entry[len + 1] = 0;
-    } else if (k == 10) {  // backspace
-      entry[strlen(entry) > 0 ? strlen(entry) - 1 : 0] = 0;
-    } else if (k == 11) {  // clear
-      entry[0] = 0;
-    } else if (k == 12 && has000 && strlen(entry) <= 9) {  // x1000
-      strcat(entry, "000");
-    } else if (k == 20 && hasMax) {
-      outValue = maxVal;
-      return dw::AMT_MAX;
-    } else if (k == 30) {
-      outValue = strtod(entry, nullptr);
-      return dw::AMT_OK;
-    } else if (k == 31) {
-      return dw::AMT_CANCEL;
-    }
-    drawEntry();
-  }
+static bool anyScore() {
+  for (int i = 0; i < dw::HS_RECORDS; i++)
+    if (game->hsScore(i) >= 1) return true;
+  return false;
 }
 
-// ---- keyboard dialog (high score name) ----
-
-static bool textDialog(const char* title, const char* prompt, char* out, int maxLen) {
-  tft.fillScreen(C_BG);
-  drawTitleBar(title, false);
-  char lines[3][64];
-  int nLines;
-  wrap(prompt, 52, lines, 3, nLines);
-  tft.setTextColor(TFT_LIGHTGREY);
-  tft.setTextFont(1);
-  for (int i = 0; i < nLines; i++) tft.drawString(lines[i], 6, TITLE_H + 4 + i * 10);
-
-  int textY = TITLE_H + 36;
-  char buf[24];
-  buf[0] = 0;
-  auto drawText = [&]() {
-    tft.fillRect(6, textY, W - 12, 20, TFT_BLACK);
-    tft.drawRect(6, textY, W - 12, 20, TFT_LIGHTGREY);
-    tft.setTextColor(TFT_YELLOW);
-    tft.setTextFont(2);
-    tft.drawString(buf, 10, textY + 3);
-  };
-  drawText();
-
-  resetBtns();
-  static const char* row1 = "QWERTYUIOP";
-  static const char* row2 = "ASDFGHJKL";
-  static const char* row3 = "ZXCVBNM";
-  const int kY = textY + 24;
-  const int kw = 29, kh = 30, gx = 1, gy = 4;
-  static char keyLabel[26][2];
-  static int keyId[26];
-  int ki = 0;
-  for (int c = 0; c < 10; c++) {
-    keyLabel[ki][0] = row1[c]; keyLabel[ki][1] = 0; keyId[ki] = row1[c];
-    addBtn(c * (kw + gx) + 4, kY, kw, kh, keyLabel[ki], ID_KEYB + ki);
-    ki++;
-  }
-  for (int c = 0; c < 9; c++) {
-    keyLabel[ki][0] = row2[c]; keyLabel[ki][1] = 0; keyId[ki] = row2[c];
-    addBtn(c * (kw + gx) + 9, kY + (kh + gy), kw, kh, keyLabel[ki], ID_KEYB + ki);
-    ki++;
-  }
-  for (int c = 0; c < 7; c++) {
-    keyLabel[ki][0] = row3[c]; keyLabel[ki][1] = 0; keyId[ki] = row3[c];
-    addBtn(c * (kw + gx) + 33, kY + 2 * (kh + gy), kw, kh, keyLabel[ki], ID_KEYB + ki);
-    ki++;
-  }
-  addBtn(4, kY + 3 * (kh + gy), 70, kh, "<", ID_KEYB + 90);
-  addBtn(78, kY + 3 * (kh + gy), 110, kh, "-", ID_KEYB + 91);  // space
-  addBtn(192, kY + 3 * (kh + gy), 124, kh, "Ok", ID_KEYB + 92);
-  drawBtns(0x2124);
-
-  for (;;) {
-    uint16_t x, y;
-    while (!getTouchPt(x, y)) delay(10);
-    int hit = -1;
-    for (int i = 0; i < nBtns; i++) {
-      const Btn& b = btns[i];
-      if (x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h) hit = i;
-    }
-    if (hit < 0) { waitRelease(); continue; }
-    int k = btns[hit].id - ID_KEYB;
-    drawBtn(btns[hit], TFT_YELLOW);
-    waitRelease();
-    drawBtn(btns[hit], 0x2124);
-    if (k < 26) {
-      if ((int)strlen(buf) < maxLen && (int)strlen(buf) < 22) {
-        int len = strlen(buf);
-        buf[len] = (char)keyId[k];
-        buf[len + 1] = 0;
-      }
-    } else if (k == 90) {
-      if (strlen(buf)) buf[strlen(buf) - 1] = 0;
-    } else if (k == 91) {
-      if ((int)strlen(buf) < maxLen && (int)strlen(buf) < 22) {
-        int len = strlen(buf);
-        buf[len] = ' ';
-        buf[len + 1] = 0;
-      }
-    } else if (k == 92) {
-      strncpy(out, buf, maxLen);
-      out[maxLen] = 0;
-      return true;
-    }
-    drawText();
-  }
-}
-
-// ---- main form ----
+// ---- main form (1003) ----
 
 static void drawMain() {
   const dw::State& s = game->state();
-  tft.fillScreen(C_BG);
-  char title[24];
-  snprintf(title, sizeof title, "%s", s.locName);
+  drawScreenBg();
   resetBtns();
-  drawTitleBar(title, true);
-  char daysTxt[16];
-  snprintf(daysTxt, sizeof daysTxt, "T:%dd", s.days);
-  tft.setTextColor(TFT_CYAN);
-  tft.setTextFont(2);
-  tft.setTextDatum(TR_DATUM);
-  tft.drawString(daysTxt, W - 34, 4);
-  tft.setTextDatum(TL_DATUM);
 
-  // header
-  tft.setTextColor(C_DIM);
-  tft.setTextFont(1);
-  tft.drawString("OWN", 4, TITLE_H + 1);
-  tft.drawString("ITEM", 52, TITLE_H + 1);
-  tft.drawString("PRICE", W - 34, TITLE_H + 1);
+  // form background + non-modal title (tap = menu)
+  pPaper(2, 2, 156, 156);
+  int tw = textW(s.locName) * 2 / 3;
+  pInk(2, 2, tw + 4, 11);
+  pTextInv(s.locName, 4, 2);
+  pInk(2, 13, 156, 2);
+  addBtn(PX(2), PY(2), PW(156), PW(11), nullptr, ID_MENU);
 
+  // triggers (frames from the form def)
   for (int i = 0; i < dw::NUM_DRUGS; i++) {
-    int y = TABLE_Y + i * ROW_H;
-    if (i & 1) tft.fillRect(0, y, W, ROW_H - 1, C_ROW_ALT);
-    tft.setTextColor(TFT_WHITE);
-    tft.setTextFont(2);
-    tft.setTextDatum(TR_DATUM);
-    char q[8];
-    snprintf(q, sizeof q, "%d", s.qty[i]);
-    tft.drawString(q, 42, y + 2);
-    tft.setTextDatum(TL_DATUM);
-    tft.drawString(dw::Game::drugName(i), 52, y + 2);
-    if (s.price[i] > 0) {
-      char p[12];
-      snprintf(p, sizeof p, "$%d", (int)s.price[i]);
-      tft.setTextColor(TFT_GREENYELLOW);
-      tft.setTextDatum(TR_DATUM);
-      tft.drawString(p, W - 6, y + 2);
-      tft.setTextDatum(TL_DATUM);
-    } else {
-      tft.setTextColor(C_DIM);
-      tft.drawString("None", 246, y + 2);
-    }
-    addBtn(0, y, 48, ROW_H - 1, nullptr, ID_ROW_BASE + i);
-    addBtn(200, y, 120, ROW_H - 1, nullptr, ID_PRICE_BASE + i);
+    int y = 20 + i * 13;
+    pTrigger(25, y, 40, 12, dw::Game::drugName(i), ID_NONE);
+    pTrigger(4, y, 20, 12, nullptr, ID_ROW_BASE + i);   // qty -> sell
+    pTrigger(66, y, 40, 12, nullptr, ID_PRICE_BASE + i);  // price -> buy
   }
 
-  // stats
-  tft.fillRect(0, STATS_Y, W, BTN_Y - STATS_Y - 1, 0x0841);  // very dark blue
-  char money[24], stats[80];
-  char c[16], d[16], b[16];
-  dw::Game::formatMoney(s.cash, c, sizeof c);
-  dw::Game::formatMoney(s.debt, d, sizeof d);
-  dw::Game::formatMoney(s.savings, b, sizeof b);
-  if (s.gun == 2) strcpy(money, "SG ");
-  else if (s.gun == 1) strcpy(money, "G ");
-  else money[0] = 0;
-  snprintf(stats, sizeof stats, "%sC:%s D:%s B:%s P:%d/%d", money, c, d, b, (int)s.coatUsed,
-           (int)s.coat);
-  tft.setTextColor(TFT_LIGHTGREY);
-  tft.setTextFont(1);
-  tft.drawString(stats, 4, STATS_Y + 4);
+  // ProcessForm(main) values
+  char buf[48];
+  tft.setTextColor(C_INK);
+  tft.setTextFont(2);
+  int total = 0;
+  for (int i = 0; i < dw::NUM_DRUGS; i++) {
+    int y = 20 + i * 13;
+    snprintf(buf, sizeof buf, "%d", s.qty[i]);
+    tft.fillRect(PX(6), PY(y), PW(18), PW(11), C_PAPER);
+    tft.drawString(buf, PX(7), PY(y) - 1);
+    total = dw::i16(total + s.qty[i]);
+    tft.fillRect(PX(75), PY(y), PW(30), PW(11), C_PAPER);
+    if (s.price[i] > 0) {
+      snprintf(buf, sizeof buf, "$%d", (int)s.price[i]);
+      tft.drawString(buf, PX(69), PY(y) - 1);
+    } else {
+      tft.drawString("None", PX(69), PY(y) - 1);
+    }
+  }
+  const double monies[3] = {s.cash, s.debt, s.savings};
+  const int mony[3] = {32, 58, 84};
+  for (int i = 0; i < 3; i++) {
+    char m[24];
+    dw::Game::formatMoney(monies[i], m, sizeof m);
+    tft.fillRect(PX(115), PY(mony[i]), PW(40), PW(11), C_PAPER);
+    tft.drawString(m, PX(115), PY(mony[i]) - 1);
+  }
+  tft.fillRect(PX(115), PY(110), PW(40), PW(11), C_PAPER);
+  snprintf(buf, sizeof buf, "%d/%d", total, (int)s.coat);
+  tft.drawString(buf, PX(110), PY(110) - 1);
+  tft.fillRect(PX(6), PY(125), PW(150), PW(11), C_PAPER);
+  snprintf(buf, sizeof buf, "Time remaining: %d days", (int)s.days);
+  tft.drawString(buf, PX(7), PY(126) - 1);
+  if (s.gun != 0) {
+    if (s.gun == 2) {
+      tft.drawString("Shot", PX(122), PY(126) - 1);
+      tft.drawString("Gun", PX(123), PY(136) - 1);
+    } else {
+      tft.drawString("Gun", PX(123), PY(126) - 1);
+    }
+  }
 
-  addBtn(0, BTN_Y, 106, 24, "Sell", ID_SELL);
-  addBtn(107, BTN_Y, 106, 24, "Jet", ID_JET);
-  addBtn(214, BTN_Y, 106, 24, "Buy", ID_BUY);
-  drawBtns();
+  // static labels (bold headers + "$")
+  pText("Cash", 121, 20, true);
+  pText("$", 109, 32);
+  pText("Debt", 120, 46, true);
+  pText("$", 109, 58);
+  pText("Savings", 113, 72, true);
+  pText("$", 109, 84);
+  pText("Coat", 121, 98, true);
+
+  pButton(5, 140, 26, 12, "Sell", ID_SELL);
+  pButton(41, 140, 25, 12, "Jet", ID_JET);
+  pButton(77, 140, 28, 12, "Buy", ID_BUY);
 }
 
-// ---- jet form ----
+// ---- jet form (1002) ----
 
 static void drawJet() {
   const dw::State& s = game->state();
-  tft.fillScreen(C_BG);
+  drawScreenBg();
   resetBtns();
-  drawTitleBar("Where to, dude?", false);
-  const int bw = 152, bh = 42;
-  for (int i = 0; i < dw::NUM_LOCS; i++) {
-    int r = i / 2, c = i % 2;
-    addBtn(c * (bw + 4) + 3, TITLE_H + 8 + r * (bh + 6), bw, bh, dw::Game::locationLabel(i),
-           ID_LOC_BASE + i, i != s.location);
+  pPaper(2, 2, 156, 156);
+  dialogFrame(2, 2, 156, 156);
+  pTitle(2, 2, 156, "Jet", true);
+  pText("Where to, dude?", 36, 20, true);
+  for (int i = 0; i < dw::NUM_LOCS; i++)
+    pTrigger(45, 40 + i * 13, 70, 12, dw::Game::locationLabel(i), ID_LOC_BASE + i, i != s.location);
+
+  if (s.location >= 0) {
+    int w = strlen(s.locName) * 6 + 70;
+    int x = 80 - (w >> 1);
+    if (x < 1) x = 1;
+    pText("Current location: ", x, 123);
+    pText(s.locName, x + 70, 123, true);
+    pButton(59, 140, 38, 12, "Cancel", ID_CANCEL);
   }
-  if (game->hasLocation())
-    addBtn((W - 120) / 2, H - 30, 120, 26, "Cancel", ID_CANCEL);
-  drawBtns();
 }
 
-// ---- high scores ----
+// ---- intro (1000) + start (1001) ----
 
-static void drawScoreRow(int i, int y) {
-  char name[24];
-  game->hsName(i, name, sizeof name);
-  tft.setTextColor(TFT_WHITE);
+static void drawIntro() {
+  drawScreenBg();
+  resetBtns();
+  pPaper(2, 2, 156, 156);
+  tft.setTextColor(C_INK);
   tft.setTextFont(2);
-  tft.drawString(name, 10, y);
-  char score[20];
-  snprintf(score, sizeof score, "$%d", dw::dtoi(game->hsScore(i)));
-  tft.setTextColor(TFT_YELLOW);
-  tft.setTextDatum(TR_DATUM);
-  tft.drawString(score, W - 10, y);
-  tft.setTextDatum(TL_DATUM);
+  pText("DopeWars", 72, 15, true);
+  pText("Version 2.4.6", 72, 30);
+  pText("Compiled 12/10/2005", 72, 40);
+  pText("Created by", 72, 52);
+  pText("  Matthew Lee", 72, 62);
+  pText("Updated by", 72, 73);
+  pText("  Michael Hallett", 72, 83);
+  pText("Based on Drug Wars", 72, 94);
+  pText("   by John E. Dell", 72, 104);
+  pText("Web port by", 72, 115);
+  pText("  Jeff Ulicny", 72, 125);
+  pText("ESP32 CYD port", 72, 136);
+  pButton(72, 148, 24, 12, "Ok", ID_OK);
 }
 
-static void drawHighScores(const char* title) {
-  tft.fillScreen(C_BG);
+static void drawStart() {
+  drawScreenBg();
   resetBtns();
-  drawTitleBar(title, false);
-  bool any = false;
-  for (int i = 0, y = TITLE_H + 10; i < dw::HS_RECORDS; i++) {
-    if (game->hsScore(i) < 1) continue;
-    any = true;
-    drawScoreRow(i, y);
-    y += 22;
-  }
-  if (!any) {
-    tft.setTextColor(C_DIM);
-    tft.setTextFont(2);
-    tft.drawString("There are no high scores.", 20, TITLE_H + 20);
-  }
-  addBtn((W - 120) / 2, H - 34, 120, 28, "Ok", ID_BACK);
-  drawBtns();
+  pPaper(2, 2, 156, 156);
+  pButton(48, 143, 60, 12, "Start Game", ID_START);
 }
 
-// ---- game over ----
+// ---- game over (1007) ----
 
 static void drawGameOver() {
   const dw::State& s = game->state();
-  tft.fillScreen(C_BG);
+  drawScreenBg();
   resetBtns();
-  drawTitleBar("Game Over", false);
-  char cash[24], final[40];
+  pPaper(2, 2, 156, 156);
+  dialogFrame(2, 2, 156, 156);
+  pTitle(2, 2, 156, "Game Over", true);
+  char cash[24], final[48];
   dw::Game::formatMoney(s.cash, cash, sizeof cash);
   snprintf(final, sizeof final, "Final Cash: $%s", cash);
-  tft.setTextColor(TFT_YELLOW);
-  tft.setTextFont(2);
-  tft.drawString(final, 10, TITLE_H + 6);
+  pText(final, 5, 20, true);
   const char *l1, *l2;
   if (s.cops == -1) { l1 = "You're dead."; l2 = "Congratulations."; }
   else if (s.cash < 0) { l1 = "The Loan Shark's thugs broke your"; l2 = "legs."; }
@@ -559,71 +590,189 @@ static void drawGameOver() {
   else if (s.cash >= 1e6) { l1 = "You retired a millionaire in the"; l2 = "Carribbean."; }
   else if (s.cash > 2000) { l1 = "Congratulations!"; l2 = "You didn't do half bad."; }
   else { l1 = "You didn't make any money!"; l2 = "Better luck next time."; }
-  tft.setTextColor(TFT_WHITE);
-  tft.drawString(l1, 10, TITLE_H + 30);
-  tft.drawString(l2, 10, TITLE_H + 48);
-  tft.setTextColor(TFT_CYAN);
-  tft.drawString("High Scores", 100, TITLE_H + 70);
-  for (int i = 0, y = TITLE_H + 92; i < dw::HS_RECORDS; i++) {
-    if (game->hsScore(i) < 1) continue;
-    drawScoreRow(i, y);
-    y += 20;
-  }
-  addBtn(60, H - 30, 200, 26, "Start New Game", ID_START);
-  drawBtns();
+  pText(l1, 5, 35);
+  pText(l2, 5, 46);
+  pText("High Scores", 49, 60, true);
+  drawScoreRows(75);
+  pButton(38, 140, 79, 12, "Start New Game", ID_START);
 }
 
-// ---- menu / about ----
+// ---- high scores popup (9111) ----
 
-static void drawMenu() {
-  tft.fillScreen(C_BG);
+static void drawHighScores() {
+  drawScreenBg();
   resetBtns();
-  drawTitleBar("Menu", false);
-  const int bw = 220, bh = 30;
-  addBtn((W - bw) / 2, TITLE_H + 10, bw, bh, "New Game", ID_NEWGAME);
-  addBtn((W - bw) / 2, TITLE_H + 10 + (bh + 6), bw, bh, "High Scores", ID_SCORES);
-  addBtn((W - bw) / 2, TITLE_H + 10 + 2 * (bh + 6), bw, bh, "Verify Scores", ID_VERIFY);
-  addBtn((W - bw) / 2, TITLE_H + 10 + 3 * (bh + 6), bw, bh, "About", ID_ABOUT);
-  addBtn((W - bw) / 2, TITLE_H + 10 + 4 * (bh + 6), bw, bh, "Back", ID_BACK);
-  drawBtns();
+  pPaper(2, 60, 156, 98);
+  dialogFrame(2, 60, 156, 98);
+  pTitle(2, 60, 156, "High Scores", true);
+  drawScoreRows(75);
+  if (!anyScore()) pText("There are no high scores.", 16, 100);
+  pButton(66, 142, 24, 12, "Ok", ID_BACK);
 }
+
+// ---- contact (8000) ----
 
 static void drawAbout() {
-  tft.fillScreen(C_BG);
+  drawScreenBg();
   resetBtns();
-  drawTitleBar("About", false);
-  tft.setTextColor(TFT_WHITE);
-  tft.setTextFont(2);
-  tft.drawString("DopeWars 2.4.6", 10, TITLE_H + 8);
-  tft.setTextColor(C_DIM);
-  tft.setTextFont(1);
-  tft.drawString("Palm OS original: Matthew Lee / Michael Hallett", 10, TITLE_H + 30);
-  tft.drawString("Concept: Drug Wars by John E. Dell", 10, TITLE_H + 42);
-  tft.drawString("Web port: Jeff Ulicny", 10, TITLE_H + 54);
-  tft.drawString("ESP32 CYD port: this repository", 10, TITLE_H + 66);
-  tft.drawString("DopeWarsSupport@gmail.com", 10, TITLE_H + 86);
-  addBtn((W - 120) / 2, H - 34, 120, 28, "Ok", ID_BACK);
-  drawBtns();
+  pPaper(2, 2, 156, 156);
+  dialogFrame(2, 2, 156, 156);
+  pInk(2, 2, 156, 11);
+  pTextInv("Contact Information", 2 + (156 - 19 * 6) / 2, 2);
+  pText("Michael Hallett", 47, 20);
+  pText("DopeWarsSupport@gmail.com", 16, 40);
+  pText("http://dopewars.kicks-ass.net", 16, 60);
+  pText("AIM: DopeWarsOnAIM", 34, 80);
+  pText("ESP32 CYD port of the web remake", 16, 100);
+  pButton(65, 120, 25, 12, "OK", ID_BACK);
 }
 
-// ---- intro ----
+// ---- menu overlay (Palm menu dropdown) ----
 
-static void drawIntro() {
-  tft.fillScreen(C_BG);
-  resetBtns();
-  tft.setTextColor(TFT_GREENYELLOW);
-  tft.setTextFont(4);
-  tft.setTextDatum(MC_DATUM);
-  tft.drawString("DopeWars", W / 2, 60);
-  tft.setTextColor(TFT_WHITE);
+static const char* MENU_ITEMS[] = {"New Game", "High Scores", "Verify Scores", "About"};
+
+static void drawMenuOverlay() {
+  int mw = 80, mx = 4, my = 15;
+  int mh = 13 * 4 + 4;
+  pPaper(mx, my, mw, mh);
+  tft.fillRect(PX(mx), PY(my), PW(mw), PW(mh), C_PAPER);
+  dialogFrame(mx, my, mw, mh);
+  tft.setTextColor(C_INK);
   tft.setTextFont(2);
-  tft.drawString("Version 2.4.6", W / 2, 100);
-  tft.setTextColor(C_DIM);
-  tft.setTextFont(1);
-  tft.drawString("Palm OS remake - ESP32 CYD port", W / 2, 122);
-  tft.setTextDatum(TL_DATUM);
-  addBtn((W - 160) / 2, H - 60, 160, 36, "Start Game", ID_START);
-  drawBtns();
+  for (int i = 0; i < 4; i++) {
+    tft.drawString(MENU_ITEMS[i], PX(mx + 4), PY(my + 3 + i * 13) - 1);
+    addBtn(PX(mx), PY(my + i * 13), PW(mw), PW(13), nullptr, ID_NEWGAME + i);
+  }
+}
+
+// ---------------------------------------------------------------- edit dialogs
+
+// Palm-style modal edit dialog above the keyboard. Button ids: Ok, [maxLabel],
+// ["000"], Cancel. Layouts follow forms 1004/1005/1006/9994/9999/9150.
+static void drawEditDialog(const char* title, const char* prompt, const char* question,
+                           const char* maxLabel, bool has000, const char* entry,
+                           int fieldX, int fieldW, bool text) {
+  const int fx = 2, fy = 2, fw = 156, fh = 68;
+  pPaper(fx, fy, fw, fh);
+  dialogFrame(fx, fy, fw, fh);
+  pTitle(fx, fy, fw, title, true);
+
+  char lines[2][64];
+  int nLines;
+  wrap(prompt, 24, lines, 2, nLines);
+  for (int i = 0; i < nLines; i++) pText(lines[i], 5, 15 + i * 11);
+
+  if (question[0]) pText(question, 5, 40);
+  if (!text) pText("$", fieldX - 6, 40);
+  pField(fieldX, 40, fieldW, 20, entry, true);
+
+  if (maxLabel[0] && has000) {  // borrow / repay: "000" beside the field
+    pButton(111, 40, 35, 12, "\"000\"", 920);
+  }
+  if (strcmp(maxLabel, "Max") == 0) {
+    pButton(20, 52, 24, 12, "Ok", ID_OK);
+    pButton(56, 52, 31, 12, "Max", 910);
+    pButton(100, 52, 38, 12, "Cancel", ID_CANCEL);
+  } else if (strcmp(maxLabel, "Entire Debt") == 0) {
+    pButton(10, 52, 24, 12, "Ok", ID_OK);
+    pButton(43, 52, 58, 12, "Entire Debt", 910);
+    pButton(111, 52, 38, 12, "Cancel", ID_CANCEL);
+  } else if (strcmp(maxLabel, "Max Amount") == 0) {
+    pButton(10, 52, 24, 12, "Ok", ID_OK);
+    pButton(40, 52, 65, 12, "Max Amount", 910);
+    pButton(111, 52, 38, 12, "Cancel", ID_CANCEL);
+  } else if (has000) {
+    pButton(30, 52, 24, 12, "Ok", ID_OK);
+    pButton(60, 52, 35, 12, "\"000\"", 920);
+    pButton(100, 52, 38, 12, "Cancel", ID_CANCEL);
+  } else {
+    pButton(66, 52, 24, 12, "Ok", ID_OK);
+  }
+}
+
+// returns AMT_OK / AMT_MAX / AMT_CANCEL
+static int amountDialog(const char* title, const char* prompt, const char* question,
+                        const char* maxLabel, double maxVal, bool has000, double& outValue) {
+  kbBuf[0] = 0;
+  kbNumeric = true;
+  bool qtyField = question[0] != 0;  // buy/sell: 3 chars, field right of question
+  int fieldX = qtyField ? 135 : (strcmp(maxLabel, "") == 0 ? 50 : 40);
+  int fieldW = qtyField ? 15 : 60;
+  int maxChars = qtyField ? 3 : 12;
+
+  auto redraw = [&]() {
+    drawScreenBg();
+    resetBtns();
+    drawEditDialog(title, prompt, question, maxLabel, has000, kbBuf, fieldX, fieldW, false);
+    drawKeyboard();
+  };
+  redraw();
+  for (;;) {
+    uint16_t x, y;
+    while (!getTouchPt(x, y)) delay(10);
+    waitRelease();
+    if (y >= KB_Y) {
+      int r = keyboardTouch(x, y, maxChars, true);
+      if (r == 1) {
+        outValue = strtod(kbBuf, nullptr);
+        return dw::AMT_OK;
+      }
+      if (r == 0) {
+        // refresh the field on the dialog
+        tft.fillRect(PX(fieldX), PY(40), PW(fieldW), PW(11), C_PAPER);
+        for (int i = fieldX; i < fieldX + fieldW; i += 2) pInk(i, 50, 1, 1);
+        tft.setTextColor(C_INK);
+        tft.setTextFont(2);
+        tft.drawString(kbBuf, PX(fieldX), PY(40) - 1);
+      }
+      continue;
+    }
+    int id = hitBtn(x, y);
+    if (id == ID_OK) { outValue = strtod(kbBuf, nullptr); return dw::AMT_OK; }
+    if (id == ID_CANCEL) return dw::AMT_CANCEL;
+    if (id == 910) return dw::AMT_MAX;
+    if (id == 920 && strlen(kbBuf) <= 9) { strcat(kbBuf, "000"); redraw(); }
+  }
+}
+
+// new high score name entry (form 9150); keyboard in abc mode
+static bool textDialog(const char* title, const char* prompt, char* out, int maxLen) {
+  kbBuf[0] = 0;
+  kbNumeric = false;
+  auto redraw = [&]() {
+    drawScreenBg();
+    resetBtns();
+    drawEditDialog(title, prompt, "Enter your name:", "", false, kbBuf, 77, 75, true);
+    drawKeyboard();
+  };
+  redraw();
+  for (;;) {
+    uint16_t x, y;
+    while (!getTouchPt(x, y)) delay(10);
+    waitRelease();
+    if (y >= KB_Y) {
+      int r = keyboardTouch(x, y, maxLen, false);
+      if (r == 1) {
+        strncpy(out, kbBuf, maxLen);
+        out[maxLen] = 0;
+        return true;
+      }
+      if (r == 0) {
+        tft.fillRect(PX(77), PY(40), PW(75), PW(11), C_PAPER);
+        for (int i = 77; i < 77 + 75; i += 2) pInk(i, 50, 1, 1);
+        tft.setTextColor(C_INK);
+        tft.setTextFont(2);
+        tft.drawString(kbBuf, PX(77), PY(40) - 1);
+      }
+      continue;
+    }
+    int id = hitBtn(x, y);
+    if (id == ID_OK) {
+      strncpy(out, kbBuf, maxLen);
+      out[maxLen] = 0;
+      return true;
+    }
+  }
 }
 
 // ---------------------------------------------------------------- UI adapter
@@ -634,9 +783,10 @@ class CydUI : public dw::UI {
             const char* p3 = "") override {
     return showAlert(a, p1, p2, p3);
   }
-  int amountDialog(const char* title, const char* prompt, bool hasMax, double maxVal, bool has000,
+  int amountDialog(const char* title, const char* prompt, const char* question,
+                   const char* maxLabel, double maxVal, bool has000,
                    double& outValue) override {
-    return ::amountDialog(title, prompt, hasMax, maxVal, has000, outValue);
+    return ::amountDialog(title, prompt, question, maxLabel, maxVal, has000, outValue);
   }
   bool textDialog(const char* title, const char* prompt, char* out, int maxLen) override {
     return ::textDialog(title, prompt, out, maxLen);
@@ -646,7 +796,8 @@ class CydUI : public dw::UI {
 
 // ---------------------------------------------------------------- flow
 
-static enum Form { F_INTRO, F_JET, F_MAIN, F_GAMEOVER, F_SCORES, F_ABOUT, F_MENU } form;
+static enum Form { F_INTRO, F_START, F_JET, F_MAIN, F_GAMEOVER, F_SCORES, F_ABOUT } form;
+static bool menuOpen = false;
 
 static void showJet() {
   form = F_JET;
@@ -683,7 +834,7 @@ static void handleMainTouch(int id) {
   if (id == ID_SELL) { alert(9107); drawMain(); }
   else if (id == ID_BUY) { alert(9106); drawMain(); }
   else if (id == ID_JET) showJet();
-  else if (id == ID_MENU) { form = F_MENU; drawMenu(); }
+  else if (id == ID_MENU) { menuOpen = true; drawMenuOverlay(); }
   else if (id >= ID_ROW_BASE && id < ID_PRICE_BASE) {
     game->sellDrug(id - ID_ROW_BASE);
     drawMain();
@@ -702,19 +853,20 @@ static void handleJetTouch(int id) {
   }
 }
 
+// returns true if the menu item was handled (menu stays open otherwise closes)
 static void handleMenuTouch(int id) {
+  menuOpen = false;
   switch (id) {
     case ID_NONE: return;
-    case ID_BACK: showMain(); break;
     case ID_NEWGAME:
       if (alert(9109) == 1) { game->startNewGame(); showJet(); }
-      else drawMenu();
+      else drawMain();
       break;
     case ID_SCORES:
       form = F_SCORES;
-      drawHighScores("High Scores");
+      drawHighScores();
       break;
-    case ID_VERIFY: drawMenu(); verifyScores(); break;
+    case ID_VERIFY: verifyScores(); drawMain(); break;
     case ID_ABOUT: form = F_ABOUT; drawAbout(); break;
   }
 }
@@ -726,7 +878,7 @@ void setup() {
   digitalWrite(TFT_BL, HIGH);
   tft.init();
   tft.setRotation(1);
-  tft.fillScreen(C_BG);
+  tft.fillScreen(TFT_BLACK);
   SPI.begin(TOUCH_CLK_PIN, TOUCH_MISO_PIN, TOUCH_MOSI_PIN, TOUCH_CS_PIN);
   touch.begin();
   touch.setRotation(1);
@@ -756,17 +908,23 @@ void loop() {
     return;
   }
   waitRelease();
-  int id = ID_NONE;
-  for (int i = 0; i < nBtns; i++) {
-    const Btn& b = btns[i];
-    if (x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h) {
-      if (b.enabled) id = b.id;
-      break;
+  int id = hitBtn(x, y);
+  if (id == ID_NONE || id == -1) {
+    if (menuOpen) {
+      menuOpen = false;
+      drawMain();
     }
+    return;
   }
-  if (id == ID_NONE) return;
+  if (menuOpen) {
+    handleMenuTouch(id);
+    return;
+  }
   switch (form) {
     case F_INTRO:
+      if (id == ID_OK) { drawStart(); form = F_START; }
+      break;
+    case F_START:
       if (id == ID_START) showJet();
       break;
     case F_MAIN: handleMainTouch(id); break;
@@ -778,6 +936,5 @@ void loop() {
     case F_ABOUT:
       if (id == ID_BACK) showMain();
       break;
-    case F_MENU: handleMenuTouch(id); break;
   }
 }

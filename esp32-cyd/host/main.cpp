@@ -21,7 +21,7 @@ using namespace dw;
 
 struct NullUI : public UI {
   int alert(const Alert&, const char* = "", const char* = "", const char* = "") override { return 0; }
-  int amountDialog(const char*, const char*, bool, double, bool, double&) override { return AMT_CANCEL; }
+  int amountDialog(const char*, const char*, const char*, const char*, double, bool, double&) override { return AMT_CANCEL; }
   bool textDialog(const char*, const char*, char*, int) override { return false; }
   void drawMain() override {}
 };
@@ -39,7 +39,8 @@ struct MockUI : public UI {
   int alert(const Alert& a, const char* = "", const char* = "", const char* = "") override {
     return std::uniform_int_distribution<int>(0, (int)a.nButtons - 1)(rng);
   }
-  int amountDialog(const char*, const char*, bool, double maxVal, bool, double& out) override {
+  int amountDialog(const char*, const char*, const char*, const char*, double maxVal, bool,
+                   double& out) override {
     int roll = std::uniform_int_distribution<int>(0, 3)(rng);
     if (roll == 0) return AMT_CANCEL;
     if (roll == 1) return AMT_MAX;

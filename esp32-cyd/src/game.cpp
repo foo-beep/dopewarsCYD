@@ -243,7 +243,7 @@ void Game::negotiateBuy(int i) {
            (int)_st.price[i], affordTxt);
   for (;;) {
     double v;
-    int btn = _ui.amountDialog(title, prompt, true, afford, false, v);
+    int btn = _ui.amountDialog(title, prompt, "How many do you want to buy?", "Max", afford, false, v);
     if (btn == AMT_CANCEL) return;
     int n = btn == AMT_MAX ? afford : dtoi(v);
     if (imul(n, _st.price[i]) > _st.cash) {
@@ -266,7 +266,7 @@ void Game::negotiateSell(int i) {
   int have = _st.qty[i];
   for (;;) {
     double v;
-    int btn = _ui.amountDialog(title, prompt, true, have, false, v);
+    int btn = _ui.amountDialog(title, prompt, "How many do you want to sell?", "Max", have, false, v);
     if (btn == AMT_CANCEL) return;
     int n = btn == AMT_MAX ? have : dtoi(v);
     if (_st.qty[i] - n < 0) {
@@ -308,8 +308,13 @@ void Game::visitShark() {
       double v = 0;
       for (;;) {
         double val;
-        int btn = _ui.amountDialog("Enter Amount", "How much would you like to repay?", false, 0, true, val);
+        int btn = _ui.amountDialog("Enter Amount", "How much would you like to repay?", "",
+                                   "Entire Debt", _st.debt, true, val);
         if (btn == AMT_CANCEL) { v = 0; }
+        else if (btn == AMT_MAX) {
+          if (_st.cash < _st.debt) { alert(9009); continue; }
+          v = _st.debt;
+        }
         else if (btn == AMT_OK) {
           v = val;
           if (v < 0) continue;
@@ -331,7 +336,8 @@ void Game::visitShark() {
       double v = 0;
       for (;;) {
         double val;
-        int btn = _ui.amountDialog("Enter Amount", "How much would you like to borrow?", true, max, true, val);
+        int btn = _ui.amountDialog("Enter Amount", "How much would you like to borrow?", "",
+                                   "Max Amount", max, true, val);
         if (btn == AMT_CANCEL) { v = 0; }
         else if (btn == AMT_MAX) { v = max; }
         else if (btn == AMT_OK) {
@@ -368,7 +374,7 @@ void Game::visitBank() {
       int btn = _ui.amountDialog("Enter Amount",
                                  withdraw ? "How much would you like to withdraw?"
                                           : "How much would you like to deposit?",
-                                 false, 0, true, val);
+                                 "", "", 0, true, val);
       if (btn == AMT_CANCEL) { v = 0; }
       else if (btn == AMT_OK) {
         v = val;
