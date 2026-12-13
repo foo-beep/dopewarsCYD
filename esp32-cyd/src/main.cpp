@@ -253,59 +253,51 @@ static void sortInt(int32_t* a, int n) {
   }
 }
 
-// 4-target calibration with median sampling, pressure filtering and a
+// 5-target calibration (4 corners + centre) with median sampling and a
 // self-check: the measured points are mapped back and the worst axis error is
-// shown; poor passes are retried automatically (up to 3), best pass is saved
+// shown; poor passes are retried (up to 3), the best pass is saved, and the
+// full summary stays on screen until tapped so it can be photographed
 static void runTouchCalibration() {
-  static const int TXP[4] = {25, 295, 25, 295};
-  static const int TYP[4] = {25, 25, 215, 215};
+  static const int TXP[5] = {25, 295, 25, 295, 160};
+  static const int TYP[5] = {25, 25, 215, 215, 120};
   TouchCal best;
+  int32_t bestRx[5] = {0}, bestRy[5] = {0};
   int bestErr = 0x7fffffff;
   tft.fillScreen(TFT_BLACK);
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
   tft.setTextFont(2);
   tft.setTextDatum(MC_DATUM);
   for (int pass = 0; pass < 3; pass++) {
-    int32_t rx[4] = {0}, ry[4] = {0};
-    for (int i = 0; i < 4; i++) {
-      char msg[24];
-      snprintf(msg, sizeof msg, "Touch the cross %d/4", i + 1);
-      tft.fillRect(0, 80, 320, 30, TFT_BLACK);
-      tft.drawString(msg, 160, 95);
+    int32_t rx[5] = {0}, ry[5] = {0};
+    for (int i = 0; i < 5; i++) {
+      tft.fillRect(0, 70, 320, 40, TFT_BLACK);
+      char msg[28];
+      if (i == 4) strcpy(msg, "Touch the centre cross");
+      else snprintf(msg, sizeof msg, "Touch the cross %d/4", i + 1);
+      tft.drawString(msg, 160, 85);
       drawCross(TXP[i], TYP[i]);
       uint16_t sx, sy;
       while (!getTouchPt(sx, sy)) delay(10);
       delay(40);
-      int32_t xs[64], ys[64], zs[64];
+      int32_t xs[64], ys[64];
       int n = 0;
       while (touch.touched() && n < 64) {
         TS_Point p = touch.getPoint();
         xs[n] = p.x;
         ys[n] = p.y;
-        zs[n] = p.z;
         n++;
         delay(4);
       }
-      int32_t ax[64], ay[64];
-      int m = 0;
-      for (int k = 0; k < n; k++) {
-        if (zs[k] > 300) {
-          ax[m] = xs[k];
-          ay[m] = ys[k];
-          m++;
-        }
+      if (n == 0) {
+        TS_Point p = touch.getPoint();
+        xs[0] = p.x;
+        ys[0] = p.y;
+        n = 1;
       }
-      if (m == 0) {
-        m = n;
-        for (int k = 0; k < n; k++) {
-          ax[k] = xs[k];
-          ay[k] = ys[k];
-        }
-      }
-      sortInt(ax, m);
-      sortInt(ay, m);
-      rx[i] = ax[m / 2];
-      ry[i] = ay[m / 2];
+      sortInt(xs, n);
+      sortInt(ys, n);
+      rx[i] = xs[n / 2];
+      ry[i] = ys[n / 2];
       waitRelease();
       delay(200);
       tft.fillRect(TXP[i] - 8, TYP[i] - 8, 17, 17, TFT_BLACK);
@@ -331,7 +323,7 @@ static void runTouchCalibration() {
     if (c.h1 == c.h2) { c.h1 = 200; c.h2 = 3700; }
     if (c.v1 == c.v2) { c.v1 = 240; c.v2 = 3800; }
     int err = 0;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
       int h = c.swap ? ry[i] : rx[i];
       int v = c.swap ? rx[i] : ry[i];
       int sx = (int)map(h, (long)c.h1, (long)c.h2, 0, 320);
@@ -344,13 +336,15 @@ static void runTouchCalibration() {
     if (err < bestErr) {
       best = c;
       bestErr = err;
+      memcpy(bestRx, rx, sizeof rx);
+      memcpy(bestRy, ry, sizeof ry);
     }
     if (err <= 40) break;
     if (pass < 2) {
-      char msg[32];
+      char msg[36];
       snprintf(msg, sizeof msg, "Poor aim (%dpx), touch to retry", err);
-      tft.fillRect(0, 80, 320, 30, TFT_BLACK);
-      tft.drawString(msg, 160, 95);
+      tft.fillRect(0, 70, 320, 40, TFT_BLACK);
+      tft.drawString(msg, 160, 90);
       uint16_t sx, sy;
       while (!getTouchPt(sx, sy)) delay(10);
       waitRelease();
@@ -360,11 +354,23 @@ static void runTouchCalibration() {
   nvs.saveTouchCal(best);
   tcal = best;
   tcalValid = true;
-  char msg[32];
-  snprintf(msg, sizeof msg, "Calibrated (err %dpx)", bestErr);
-  tft.fillRect(0, 80, 320, 30, TFT_BLACK);
-  tft.drawString(msg, 160, 95);
-  delay(1200);
+  char l1[48], l2[56], l3[64];
+  snprintf(l1, sizeof l1, "err %dpx swap %d", bestErr, best.swap);
+  snprintf(l2, sizeof l2, "h %d..%d  v %d..%d", (int)best.h1, (int)best.h2,
+           (int)best.v1, (int)best.v2);
+  snprintf(l3, sizeof l3, "raw %d,%d %d,%d %d,%d %d,%d %d,%d", (int)bestRx[0],
+           (int)bestRy[0], (int)bestRx[1], (int)bestRy[1], (int)bestRx[2],
+           (int)bestRy[2], (int)bestRx[3], (int)bestRy[3], (int)bestRx[4],
+           (int)bestRy[4]);
+  tft.fillScreen(TFT_BLACK);
+  tft.drawString("Calibrated - touch to continue", 160, 60);
+  tft.drawString(l1, 160, 100);
+  tft.drawString(l2, 160, 120);
+  tft.drawString(l3, 160, 140);
+  uint16_t sx, sy;
+  while (!getTouchPt(sx, sy)) delay(10);
+  waitRelease();
+  delay(200);
   tft.setTextDatum(TL_DATUM);
 }
 
