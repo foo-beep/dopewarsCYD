@@ -36,10 +36,14 @@ compiles unchanged on the host for headless testing (`host/main.cpp`).
 
 ```bash
 cd esp32-cyd
-pio run -e cyd2usb -t upload    # CYD2USB board (micro-USB + USB-C ports)
+pio run -t upload               # CYD2USB board (micro-USB + USB-C ports)
 pio run -e cyd-ili9341 -t upload  # 1x micro-USB board (ILI9341)
 pio device monitor              # serial monitor
 ```
+
+Plain `pio run`/`pio run -t upload` uses the default `cyd2usb` environment
+(set via `default_envs` in `platformio.ini`), so only the matching firmware is
+flashed.
 
 The two board revisions need different display drivers: the CYD2USB
 (micro-USB **and** USB-C ports) uses an **ST7789** controller with an inverted
