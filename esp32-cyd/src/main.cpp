@@ -322,16 +322,15 @@ static void runTouchCalibration() {
     }
     if (c.h1 == c.h2) { c.h1 = 200; c.h2 = 3700; }
     if (c.v1 == c.v2) { c.v1 = 240; c.v2 = 3800; }
-    int err = 0;
-    for (int i = 0; i < 5; i++) {
-      int h = c.swap ? ry[i] : rx[i];
-      int v = c.swap ? rx[i] : ry[i];
+    int err;
+    if (abs((int)(c.h2 - c.h1)) < 800 || abs((int)(c.v2 - c.v1)) < 800) {
+      err = 999;
+    } else {
+      int h = c.swap ? ry[4] : rx[4];
+      int v = c.swap ? rx[4] : ry[4];
       int sx = (int)map(h, (long)c.h1, (long)c.h2, 0, 320);
       int sy = (int)map(v, (long)c.v1, (long)c.v2, 0, 240);
-      int dx = abs(sx - TXP[i]);
-      int dy = abs(sy - TYP[i]);
-      if (dx > err) err = dx;
-      if (dy > err) err = dy;
+      err = max(abs(sx - 160), abs(sy - 120));
     }
     if (err < bestErr) {
       best = c;
@@ -354,19 +353,21 @@ static void runTouchCalibration() {
   nvs.saveTouchCal(best);
   tcal = best;
   tcalValid = true;
-  char l1[48], l2[56], l3[64];
+  char l1[48], l2[56], l3[40], l4[40];
   snprintf(l1, sizeof l1, "err %dpx swap %d", bestErr, best.swap);
   snprintf(l2, sizeof l2, "h %d..%d  v %d..%d", (int)best.h1, (int)best.h2,
            (int)best.v1, (int)best.v2);
-  snprintf(l3, sizeof l3, "raw %d,%d %d,%d %d,%d %d,%d %d,%d", (int)bestRx[0],
+  snprintf(l3, sizeof l3, "raw %d,%d %d,%d %d,%d", (int)bestRx[0],
            (int)bestRy[0], (int)bestRx[1], (int)bestRy[1], (int)bestRx[2],
-           (int)bestRy[2], (int)bestRx[3], (int)bestRy[3], (int)bestRx[4],
-           (int)bestRy[4]);
+           (int)bestRy[2]);
+  snprintf(l4, sizeof l4, "raw %d,%d %d,%d", (int)bestRx[3], (int)bestRy[3],
+           (int)bestRx[4], (int)bestRy[4]);
   tft.fillScreen(TFT_BLACK);
-  tft.drawString("Calibrated - touch to continue", 160, 60);
-  tft.drawString(l1, 160, 100);
-  tft.drawString(l2, 160, 120);
-  tft.drawString(l3, 160, 140);
+  tft.drawString("Calibrated - touch to continue", 160, 45);
+  tft.drawString(l1, 160, 85);
+  tft.drawString(l2, 160, 105);
+  tft.drawString(l3, 160, 125);
+  tft.drawString(l4, 160, 145);
   uint16_t sx, sy;
   while (!getTouchPt(sx, sy)) delay(10);
   waitRelease();
